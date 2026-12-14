@@ -598,16 +598,21 @@ extern "C" {
     struct llama_moe_cache_fill {
         const struct ggml_tensor * w;      // the host experts the slot caches
         int32_t                    expert; // the expert of w
-        void                     * dst;    // w->nb[2] bytes of device memory the host writes
+        void                     * dst;    // w->nb[2] bytes the host writes: device memory, or host staging (llama_moe_cache_fill_staged)
     };
     // async == false: fills every slot, after the fills started before, and returns when all are done (n_fills may be 0)
     // async == true: starts filling and returns at once, the fills array is valid only during the call;
     //                the device reads none of these slots until a later call with async == false returns
     typedef void (*llama_moe_cache_fill_fn)(void * user_data, const struct llama_moe_cache_fill * fills, size_t n_fills, bool async);
-    // [EXPERIMENTAL] fill the MoE cache misses in place instead of uploading them from w->data,
-    // for a device whose memory the host writes directly (unified memory)
-    // returns false if the context has no MoE cache or a cache buffer has no host address
-    LLAMA_API bool llama_set_moe_cache_fill(struct llama_context * ctx, llama_moe_cache_fill_fn fn, void * user_data);
+    // [EXPERIMENTAL] fill the MoE cache misses with fn instead of uploading them from w->data: in place for a device
+    // whose memory the host writes directly (unified memory); elsewhere staged, dst being host memory the cache
+    // uploads to the device after the synchronous fill (the async fills of the read-ahead stay in place only)
+    // dst_align: the alignment fn reads into without a copy of its own (a reader that bypasses the system's file cache),
+    // which a staging's start is given; 0 or 1 for any
+    // returns false if the context has no MoE cache
+    LLAMA_API bool llama_set_moe_cache_fill(struct llama_context * ctx, llama_moe_cache_fill_fn fn, void * user_data, size_t dst_align);
+    // [EXPERIMENTAL] true where a fill function is set and a cache device's misses are staged, not filled in place
+    LLAMA_API bool llama_moe_cache_fill_staged(const struct llama_context * ctx);
     // fill the MoE cache's free slots with these experts, each (layer << 16) | expert, in the order given (the hottest
     // first): nothing cached is evicted, and the filling stops where the cache is full; returns the experts filled
     // [EXPERIMENTAL]
@@ -623,6 +628,7 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
@@ -1358,6 +1364,7 @@ extern "C" {
     /// @param text The char pointer must be large enough to hold the resulting text.
     /// @return Returns the number of chars/bytes on success, no more than text_len_max.
     /// @return Returns a negative number on failure - the number of chars/bytes that would have been returned.
+    /// @return Returns INT32_MIN on overflow (e.g., detokenization result size exceeds int32_t limit)
     /// @param remove_special Allow to remove BOS and EOS tokens if model is configured to do so.
     /// @param unparse_special If true, special tokens are rendered in the output.
     LLAMA_API int32_t llama_detokenize(
